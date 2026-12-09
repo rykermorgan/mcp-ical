@@ -1,5 +1,6 @@
 import sys
-from datetime import datetime
+from datetime import date, datetime
+from typing import Literal
 from functools import lru_cache
 from textwrap import dedent
 
@@ -147,7 +148,12 @@ async def create_event(create_event_request: CreateEventRequest) -> str:
 
 
 @mcp.tool()
-async def update_event(event_id: str, update_event_request: UpdateEventRequest) -> str:
+async def update_event(
+    event_id: str,
+    update_event_request: UpdateEventRequest,
+    occurrence_date: date | None = None,
+    span: Literal["this", "future"] = "this",
+) -> str:
     """Update an existing calendar event.
 
     Before using this tool, make sure to:
@@ -158,8 +164,15 @@ async def update_event(event_id: str, update_event_request: UpdateEventRequest) 
     5. Ask if they want to add/update notes if not specified
     6. Ask if they want to set reminders for the event
 
+    Recurring events: pass occurrence_date (YYYY-MM-DD) to pick which occurrence to change.
+    span="this" (default) changes only that occurrence, like "Save for this event only" in
+    Calendar. span="future" changes it and every later occurrence; changing recurrence_rule
+    requires it.
+
     Args:
         event_id: Unique identifier of the event to update
+        occurrence_date: Date of the occurrence to change. Required for recurring events.
+        span: "this" (default) or "future"
         title: Optional new title
         start_time: Optional new start time in ISO format
         end_time: Optional new end time in ISO format
@@ -187,7 +200,7 @@ async def update_event(event_id: str, update_event_request: UpdateEventRequest) 
     """
     try:
         manager = get_calendar_manager()
-        event = manager.update_event(event_id, update_event_request)
+        event = manager.update_event(event_id, update_event_request, occurrence_date, span)
         if not event:
             return f"Failed to update event. Event with ID {event_id} not found or update failed."
 

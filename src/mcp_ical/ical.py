@@ -1,5 +1,6 @@
 import sys
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from typing import Literal
 from threading import Semaphore
 from typing import Any
 
@@ -136,23 +137,28 @@ class CalendarManager:
             logger.exception(e)
             raise
 
-    def update_event(self, event_id: str, request: UpdateEventRequest) -> Event:
+    def update_event(
+        self,
+        event_id: str,
+        request: UpdateEventRequest,
+        occurrence_date: date | None = None,
+        span: Literal["this", "future"] = "this",
+    ) -> Event:
         """Update an existing event by its identifier
 
         Args:
             event_id: The unique identifier of the event to update
             request: The update request containing the fields to modify
+            occurrence_date: For a recurring event, the date of the occurrence to edit.
+                Required for recurring events.
+            span: "this" edits only that occurrence; "future" edits it and every later one.
 
         Returns:
             Event | None: The updated event if successful, None if failed
         """
-        existing_event = self.find_event_by_id(event_id)
-        if not existing_event:
-            raise NoSuchEventException(event_id)
-
-        existing_ek_event = existing_event._raw_event
-        if not existing_ek_event:
-            raise NoSuchEventException(event_id)
+        if request.recurrence_rule is not None and span != "future":
+            raise ValueError('Changing the recurrence rule requires span="future".')
+        existing_ek_event = self._resolve_ek_event(event_id, occurrence_date)
 
         if request.title is not None:
             existing_ek_event.setTitle_(request.title)
@@ -192,25 +198,32 @@ class CalendarManager:
             existing_ek_event.setAlarms_(alarms)
 
         try:
-            # Use EKSpanFutureEvents to update all future events in the case the event is a recurring one
-            success, error = self.event_store.saveEvent_span_error_(existing_ek_event, EKSpanFutureEvents, None)
+            success, error = self.event_store.saveEvent_span_error_(existing_ek_event, _ek_span(span), None)
 
             if not success:
                 logger.error(f"Failed to update event: {error}")
                 raise Exception(error)
 
-            logger.info(f"Successfully updated event: {request.title or existing_event.title}")
+            logger.info(f"Successfully updated event: {existing_ek_event.title()} (span={span})")
             return Event.from_ekevent(existing_ek_event)
 
         except Exception as e:
             logger.error(f"Failed to update event: {e}")
             raise
 
-    def delete_event(self, event_id: str) -> bool:
+    def delete_event(
+        self,
+        event_id: str,
+        occurrence_date: date | None = None,
+        span: Literal["this", "future"] = "this",
+    ) -> bool:
         """Delete an event by its identifier
 
         Args:
             event_id: The unique identifier of the event to delete
+            occurrence_date: For a recurring event, the date of the occurrence to delete.
+                Required for recurring events.
+            span: "this" deletes only that occurrence; "future" deletes it and every later one.
 
         Returns:
             bool: True if deletion was successful, False otherwise
@@ -219,16 +232,11 @@ class CalendarManager:
             NoSuchEventException: If the event with the given ID doesn't exist
             Exception: If there was an error deleting the event
         """
-        existing_event = self.find_event_by_id(event_id)
-        if not existing_event:
-            raise NoSuchEventException(event_id)
-
-        existing_ek_event = existing_event._raw_event
-        if not existing_ek_event:
-            raise NoSuchEventException(event_id)
+        existing_ek_event = self._resolve_ek_event(event_id, occurrence_date)
+        existing_event = Event.from_ekevent(existing_ek_event)
 
         try:
-            success, error = self.event_store.removeEvent_span_error_(existing_ek_event, EKSpanFutureEvents, None)
+            success, error = self.event_store.removeEvent_span_error_(existing_ek_event, _ek_span(span), None)
 
             if not success:
                 logger.error(f"Failed to delete event: {error}")
@@ -240,6 +248,32 @@ class CalendarManager:
         except Exception as e:
             logger.error(f"Failed to delete event: {e}")
             raise
+
+    def _resolve_ek_event(self, event_id: str, occurrence_date: date | None) -> EKEvent:
+        """Return the EKEvent to act on.
+
+        eventWithIdentifier_ returns the first occurrence of a recurring series, so
+        editing it with a span would hit the wrong occurrence. For recurring events the
+        caller must name the occurrence by date.
+        """
+        ekevent = self.event_store.eventWithIdentifier_(event_id)
+        if not ekevent:
+            raise NoSuchEventException(event_id)
+        if not ekevent.hasRecurrenceRules():
+            return ekevent
+        if occurrence_date is None:
+            raise ValueError(
+                "This is a recurring event. Pass occurrence_date (YYYY-MM-DD) to choose which "
+                'occurrence to change, and span="future" to also change every later one.'
+            )
+        day_start = datetime.combine(occurrence_date, datetime.min.time())
+        predicate = self.event_store.predicateForEventsWithStartDate_endDate_calendars_(
+            day_start, day_start + timedelta(days=1), [ekevent.calendar()]
+        )
+        for candidate in self.event_store.eventsMatchingPredicate_(predicate) or []:
+            if candidate.eventIdentifier() == event_id:
+                return candidate
+        raise ValueError(f"Recurring event {event_id} has no occurrence on {occurrence_date}.")
 
     def find_event_by_id(self, identifier: str) -> Event | None:
         """Find an event by its identifier
@@ -412,3 +446,11 @@ class NoSuchCalendarException(Exception):
 class NoSuchEventException(Exception):
     def __init__(self, event_id: str):
         super().__init__(f"Event with id: {event_id} does not exist")
+
+
+def _ek_span(span: str):
+    if span == "this":
+        return EKSpanThisEvent
+    if span == "future":
+        return EKSpanFutureEvents
+    raise ValueError(f'span must be "this" or "future", got {span!r}')
